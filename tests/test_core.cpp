@@ -1208,6 +1208,53 @@ void test_sequence_structure() {
   ::waitpid(pid, nullptr, 0);
 }
 
+void test_refine_after_truncated() {
+  auto slot = std::make_unique<std::int32_t>(42);
+  std::string error;
+  auto memory = gamex::ProcessMemory::open(::getpid(), &error);
+  expect(memory.has_value(),
+         error.empty() ? "open self for truncated refine" : error);
+  if (!memory) {
+    return;
+  }
+  gamex::Scanner scanner(*memory);
+  std::vector<gamex::ScanHit> seed;
+  for (int i = 0; i < 3; ++i) {
+    gamex::ScanHit hit;
+    hit.address = reinterpret_cast<std::uintptr_t>(slot.get());
+    hit.previous = {std::byte{42}, std::byte{0}, std::byte{0}, std::byte{0}};
+    seed.push_back(hit);
+  }
+  // Три однакові адреси — для тесту прапорця достатньо однієї логічної.
+  seed[1].address = reinterpret_cast<std::uintptr_t>(slot.get()) + 4;
+  seed[2].address = reinterpret_cast<std::uintptr_t>(slot.get()) + 8;
+  auto extra = std::make_unique<std::array<std::int32_t, 2>>();
+  (*extra)[0] = 42;
+  (*extra)[1] = 42;
+  seed[1].address = reinterpret_cast<std::uintptr_t>(&(*extra)[0]);
+  seed[2].address = reinterpret_cast<std::uintptr_t>(&(*extra)[1]);
+  scanner.replace_hits(seed);
+  expect(scanner.hit_count() == 3, "seeded three hits");
+  scanner.mark_truncated_for_test();
+  expect(scanner.truncated(), "truncated flag set");
+
+  *slot = 43;
+  (*extra)[0] = 43;
+  (*extra)[1] = 43;
+  gamex::ScanQuery grew;
+  grew.type = gamex::ValueType::Int32;
+  grew.endian = gamex::Endian::Little;
+  grew.op = gamex::CompareOp::Increased;
+  grew.alignment = 4;
+  const auto refined = scanner.refine(grew);
+  expect(refined.ok,
+         refined.message.empty() ? "refine after truncated" : refined.message);
+  expect(refined.hit_count == 3,
+         "refine after truncated keeps matching hits (not wipe to 0)");
+  expect(!scanner.truncated() || refined.hit_count > 0,
+         "refine did not leave empty result due to stale truncated_");
+}
+
 void test_replace_hits_undo() {
   auto opened = gamex::ProcessMemory::open(::getpid(), nullptr);
   expect(opened.has_value(), "open self for replace_hits");
@@ -1259,6 +1306,7 @@ int main() {
   test_dump_formula_empty_slot();
   test_dump_formula_success();
   test_between_filter();
+  test_refine_after_truncated();
   test_process_starttime();
   test_replace_hits_undo();
   test_module_bind_and_resolve();

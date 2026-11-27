@@ -648,6 +648,9 @@ ScanStatus Scanner::refine_hits(const ScanQuery &query,
   const std::vector<std::byte> old_previous = std::move(previous_);
   addresses_.clear();
   previous_.clear();
+  // Ліміт стосувався попереднього проходу; інакше цикл одразу виходить
+  // з порожнім списком після truncated scan.
+  truncated_ = false;
   width_ = static_cast<std::uint32_t>(width);
   status.total = old_addresses.size();
 
@@ -732,6 +735,8 @@ ScanStatus Scanner::refine_snapshot(const ScanQuery &query,
   for (const Snapshot &snapshot : snapshots_) {
     status.total += snapshot.data.size();
   }
+  // Як і в refine_hits: ліміт попереднього проходу не блокує відсів.
+  truncated_ = false;
   width_ = static_cast<std::uint32_t>(width);
   constexpr std::size_t kChunk = 1u << 20;
   std::vector<std::byte> live(kChunk + width);

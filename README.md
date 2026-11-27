@@ -71,7 +71,18 @@ cmake --install build
 gamex
 ```
 
-Встановлюється: `bin/gamex`, ярлик `share/applications/gamex.desktop`, іконки `share/icons/hicolor/…`, документація `share/doc/gamex/` (`LICENSE`, `NOTICE`, `README.md`).
+Встановлюється: `bin/gamex`, ярлик `share/applications/gamex.desktop`, іконки `share/icons/hicolor/…`, документація `share/doc/gamex/` (`LICENSE`, `NOTICE`, `README.md`, `CONTRIBUTING.md`).
+
+### Релізні пакети (.deb / .tar.gz)
+
+З офіційним Qt у `~/Qt/…` (бандл Qt у пакеті, як у Фініку):
+
+```bash
+./scripts/package.sh
+# артефакти: dist/gamex_0.9.0_amd64.deb і dist/gamex-0.9.0-Linux.tar.gz
+```
+
+Текст і кроки для GitHub Release — у `packaging/GITHUB_RELEASE_v0.9.md`. Опційно: `sudo apt install libx11-dev` (фільтр панелі оболонки), `libcapstone-dev` (мнемоніка в watchpoint).
 
 ### Видалення
 
@@ -129,10 +140,12 @@ rm -rf "$HOME/.local/share/doc/gamex"
 ## Каталоги
 
 ```text
-src/core   пам'ять, сканер, таблиця, заморозка, watchpoint, профілі емуляторів
-src/ui     вікно Qt
-tests      перевірки ядра без Qt
-cmake/     шаблон номера/часу збірки
+src/core     пам'ять, сканер, таблиця, заморозка, watchpoint, профілі емуляторів
+src/ui       вікно Qt
+tests        перевірки ядра без Qt
+cmake/       номер збірки, бандл Qt для пакетів
+packaging/   обгортка bin/gamex, текст GitHub Release
+scripts/     package.sh → dist/*.deb *.tar.gz
 ```
 
 ## Розробка / Contributors

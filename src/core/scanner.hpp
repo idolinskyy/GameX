@@ -69,6 +69,9 @@ public:
   bool has_snapshot() const { return !snapshots_.empty(); }
   bool truncated() const { return truncated_; }
 
+  // Лише для тестів: імітує «досягнуто ліміт» без 2M хітів.
+  void mark_truncated_for_test() { truncated_ = true; }
+
 private:
   struct Snapshot {
     std::uintptr_t base = 0;

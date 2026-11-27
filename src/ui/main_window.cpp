@@ -1276,6 +1276,8 @@ void MainWindow::wait_for_scan_thread() {
   }
   scan_thread_ = nullptr;
   scanning_ = false;
+  formula_busy_ = false;
+  pending_reset_ = false;
   if (scan_button_ != nullptr) {
     set_scanning(false);
   }
@@ -1319,9 +1321,16 @@ void MainWindow::run_scan(bool refine) {
 
 void MainWindow::reset_scan() {
   if (scanning_) {
+    pending_reset_ = true;
     stop_scan();
+    write_status("Зупинка пошуку, потім скидання…");
     return;
   }
+  apply_reset_scan();
+}
+
+void MainWindow::apply_reset_scan() {
+  pending_reset_ = false;
   if (scanner_) {
     scanner_->reset();
   }
@@ -1625,6 +1634,10 @@ void MainWindow::add_selected_hit() {
   if (!memory_) {
     return;
   }
+  if (scanning_) {
+    write_status("Зачекайте завершення пошуку");
+    return;
+  }
   const auto ranges = results_->selectedRanges();
   if (ranges.isEmpty()) {
     QMessageBox::information(
@@ -1654,7 +1667,19 @@ void MainWindow::add_selected_hit() {
                   ? field.description
                   : last_structure_->name + "." + field.description;
           entry.group = last_structure_->name;
-          entry.frozen_value = field.value.bytes;
+          {
+            const std::size_t width =
+                is_fixed_width(field.type) ? fixed_width(field.type) : 0;
+            if (width != 0) {
+              entry.frozen_value.resize(width);
+              const auto io = memory_->read(entry.address, entry.frozen_value);
+              if (!io.ok() || io.transferred != width) {
+                entry.frozen_value = field.value.bytes;
+              }
+            } else {
+              entry.frozen_value = field.value.bytes;
+            }
+          }
           std::string error;
           if (emu != nullptr) {
             if (!bind_entry_to_emulator(entry, entry.address, &error)) {
@@ -1866,6 +1891,11 @@ void MainWindow::on_table_changed(QTableWidgetItem *item) {
     return;
   }
   if (item->column() == ColValue && memory_ && is_fixed_width(entry.type)) {
+    if (scanning_) {
+      show_entries();
+      write_status("Зачекайте завершення пошуку перед записом");
+      return;
+    }
     if (!entry.resolved) {
       QMessageBox::warning(this, "GameX",
                            "Адреса не розв'язана — запис заборонено");
@@ -2331,6 +2361,10 @@ void MainWindow::toggle_freeze_selected() {
 }
 
 void MainWindow::set_value_selected() {
+  if (scanning_) {
+    write_status("Зачекайте завершення пошуку перед записом");
+    return;
+  }
   const auto rows = selected_entry_rows();
   if (rows.empty()) {
     write_status("F6: виділіть рядок у нижній таблиці");
@@ -2442,6 +2476,10 @@ void MainWindow::bind_selected_to_module() {
 }
 
 void MainWindow::open_hex_for_selected() {
+  if (scanning_) {
+    write_status("Зачекайте завершення пошуку перед Hex");
+    return;
+  }
   if (!memory_) {
     QMessageBox::information(this, "GameX", "Спочатку оберіть процес");
     return;
@@ -2884,21 +2922,35 @@ void MainWindow::refine_by_formula() {
     return;
   }
   remember_refine_undo();
-  std::string error;
-  const ScanStatus status =
-      dumps_.refine_formula(*scanner_, *memory_, last_scan_type_,
-                            last_scan_endian_, formula.toStdString(), &error);
-  if (!status.ok) {
-    clear_refine_undo();
-    QMessageBox::warning(this, "GameX", QString::fromStdString(status.message));
-    update_scan_controls();
-    return;
-  }
-  show_hits();
-  write_status(QString("Формула «%1»: залишилось %2")
-                   .arg(formula)
-                   .arg(static_cast<qulonglong>(status.hit_count)));
-  update_scan_controls();
+  start_formula_worker(formula.toStdString());
+}
+
+void MainWindow::start_formula_worker(std::string formula) {
+  cancel_.store(false);
+  formula_busy_ = true;
+  set_scanning(true);
+  progress_->setValue(0);
+  progress_->setFormat("Формула…");
+
+  auto *thread = new QThread(this);
+  scan_thread_ = thread;
+  auto *worker =
+      new ScanWorker(scanner_.get(), memory_.get(), &dumps_, last_scan_type_,
+                     last_scan_endian_, std::move(formula), &cancel_,
+                     &last_status_, &status_mutex_);
+  worker->moveToThread(thread);
+  connect(thread, &QThread::started, worker, &ScanWorker::start);
+  connect(worker, &ScanWorker::progress, this, &MainWindow::on_scan_progress);
+  connect(worker, &ScanWorker::completed, this, &MainWindow::on_scan_completed);
+  connect(worker, &ScanWorker::completed, worker, &QObject::deleteLater);
+  connect(worker, &ScanWorker::completed, thread, &QThread::quit);
+  connect(thread, &QThread::finished, this, [this, thread] {
+    if (scan_thread_ == thread) {
+      scan_thread_ = nullptr;
+    }
+  });
+  connect(thread, &QThread::finished, thread, &QObject::deleteLater);
+  thread->start();
 }
 
 void MainWindow::open_dump_help() {
@@ -3040,18 +3092,43 @@ void MainWindow::on_scan_completed() {
     std::lock_guard lock(status_mutex_);
     status = last_status_;
   }
+  const bool was_formula = formula_busy_;
+  formula_busy_ = false;
   scanning_ = false;
   progress_->setRange(0, 1000);
   progress_->setValue(status.cancelled ? progress_->value() : 1000);
   if (!status.ok) {
+    if (was_formula) {
+      clear_refine_undo();
+    }
     // Невдалий перший прохід / структура — не лишаємо «завислі» шаблони.
-    if (!scan_session_) {
+    if (!scan_session_ && !was_formula) {
       last_structure_.reset();
     }
     progress_->setFormat("Помилка");
     statusBar()->showMessage(QString::fromStdString(status.message));
     QMessageBox::warning(this, "GameX", QString::fromStdString(status.message));
     update_scan_controls();
+    if (pending_reset_) {
+      apply_reset_scan();
+    }
+    return;
+  }
+  if (was_formula) {
+    show_hits();
+    const QString formula = formula_edit_ != nullptr
+                                ? formula_edit_->text().trimmed()
+                                : QString();
+    const QString message =
+        QString("Формула «%1»: залишилось %2")
+            .arg(formula)
+            .arg(static_cast<qulonglong>(status.hit_count));
+    progress_->setFormat(message);
+    statusBar()->showMessage(message);
+    update_scan_controls();
+    if (pending_reset_) {
+      apply_reset_scan();
+    }
     return;
   }
   const bool useful = status.hit_count > 0 || status.snapshot ||
@@ -3095,6 +3172,9 @@ void MainWindow::on_scan_completed() {
   progress_->setFormat(message);
   statusBar()->showMessage(message);
   update_scan_controls();
+  if (pending_reset_) {
+    apply_reset_scan();
+  }
 }
 
 } // namespace gamex

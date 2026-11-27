@@ -12,6 +12,15 @@ ScanWorker::ScanWorker(Scanner *scanner, ScanQuery query, bool refine,
       cancel_(cancel), status_(status), status_mutex_(status_mutex),
       structure_(std::move(structure)) {}
 
+ScanWorker::ScanWorker(Scanner *scanner, ProcessMemory *memory, DumpBook *dumps,
+                       ValueType type, Endian endian, std::string formula,
+                       std::atomic<bool> *cancel, ScanStatus *status,
+                       std::mutex *status_mutex)
+    : scanner_(scanner), memory_(memory), dumps_(dumps),
+      formula_mode_(true), formula_type_(type), formula_endian_(endian),
+      formula_(std::move(formula)), cancel_(cancel), status_(status),
+      status_mutex_(status_mutex) {}
+
 void ScanWorker::start() {
   auto last_emit =
       std::chrono::steady_clock::now() - std::chrono::milliseconds(200);
@@ -26,7 +35,19 @@ void ScanWorker::start() {
     return cancel_ == nullptr || !cancel_->load();
   };
   ScanStatus status;
-  if (structure_) {
+  if (formula_mode_) {
+    emit progress(0, 0);
+    std::string error;
+    if (scanner_ == nullptr || memory_ == nullptr || dumps_ == nullptr) {
+      status.message = "Немає сканера для формули";
+    } else {
+      status = dumps_->refine_formula(*scanner_, *memory_, formula_type_,
+                                      formula_endian_, formula_, &error);
+      if (!status.ok && status.message.empty() && !error.empty()) {
+        status.message = error;
+      }
+    }
+  } else if (structure_) {
     status = scanner_->scan_structure(*structure_, query_, control);
   } else if (refine_) {
     status = scanner_->refine(query_, control);

@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
 
 project(gamex
-    VERSION 0.1.0
+    VERSION 0.9.0
     DESCRIPTION "Linux memory editor for local single-player games"
     LANGUAGES CXX)
 

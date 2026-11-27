@@ -83,8 +83,10 @@ private:
   void run_scan(bool refine);
   void start_scan_worker(ScanQuery query, bool refine,
                          std::optional<StructureTemplate> structure);
+  void start_formula_worker(std::string formula);
   void wait_for_scan_thread();
   void reset_scan();
+  void apply_reset_scan();
   void undo_refine();
   void remember_refine_undo();
   void clear_refine_undo();
@@ -217,6 +219,8 @@ private:
   pid_t launched_pid_ = -1;
   bool updating_ = false;
   bool scanning_ = false;
+  bool formula_busy_ = false;
+  bool pending_reset_ = false;
   bool ignore_child_errors_ = false;
   // Є активна сесія пошуку (збіги / знімок / структура) — до «Скинути».
   bool scan_session_ = false;

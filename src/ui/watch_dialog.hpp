@@ -6,10 +6,12 @@
 
 #include <atomic>
 #include <cstdint>
+#include <optional>
 
 class QLabel;
 class QPlainTextEdit;
 class QPushButton;
+class QTimer;
 
 namespace gamex {
 
@@ -23,9 +25,11 @@ public:
 
 private:
   void on_wait();
+  void on_wait_tick();
   void on_step();
   void on_until_ret();
   void on_stop_wait();
+  void finish_wait(const QString &status_text);
   void show_hit(const WatchHit &hit);
   void set_busy(bool busy);
   void append_log(const QString &text);
@@ -38,6 +42,7 @@ private:
   std::atomic<bool> cancel_{false};
   bool waiting_ = false;
 
+  QTimer *wait_timer_ = nullptr;
   QLabel *status_ = nullptr;
   QPlainTextEdit *log_ = nullptr;
   QPushButton *wait_button_ = nullptr;

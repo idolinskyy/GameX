@@ -56,7 +56,7 @@ ctest --test-dir build --output-on-failure
 | `GAMEX_BUILD_TESTS` | `ON`/`OFF` — тести ядра                        |
 | `GAMEX_QT_ROOT`     | шлях до Qt з офіційного інсталера (`…/gcc_64`) |
 
-Після кожної збірки `gamex` інкрементується `cmake/build_number` (файл у `.gitignore`) — версія вигляду `0.1.N`.
+Після кожної збірки `gamex` інкрементується `cmake/build_number` (файл у `.gitignore`) — версія вигляду `0.9.N` (major.minor з `CMakeLists.txt` + номер збірки).
 
 `compile_commands.json` з’являється в `build/` (`CMAKE_EXPORT_COMPILE_COMMANDS`); для clangd можна зробити symlink у корінь.
 

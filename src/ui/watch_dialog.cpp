@@ -1,12 +1,12 @@
 #include "ui/watch_dialog.hpp"
 
-#include <QApplication>
 #include <QDialogButtonBox>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QTimer>
 #include <QVBoxLayout>
 
 namespace gamex {
@@ -47,6 +47,10 @@ WatchDialog::WatchDialog(pid_t pid, std::uintptr_t address, std::size_t size,
   step_button_->setEnabled(false);
   ret_button_->setEnabled(false);
 
+  wait_timer_ = new QTimer(this);
+  wait_timer_->setSingleShot(true);
+  connect(wait_timer_, &QTimer::timeout, this, &WatchDialog::on_wait_tick);
+
   auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, this);
 
   connect(wait_button_, &QPushButton::clicked, this, &WatchDialog::on_wait);
@@ -73,6 +77,9 @@ WatchDialog::WatchDialog(pid_t pid, std::uintptr_t address, std::size_t size,
 
 WatchDialog::~WatchDialog() {
   cancel_.store(true);
+  if (wait_timer_ != nullptr) {
+    wait_timer_->stop();
+  }
   session_.detach();
 }
 
@@ -131,6 +138,14 @@ void WatchDialog::show_hit(const WatchHit &hit) {
   set_busy(false);
 }
 
+void WatchDialog::finish_wait(const QString &status_text) {
+  if (wait_timer_ != nullptr) {
+    wait_timer_->stop();
+  }
+  status_->setText(status_text);
+  set_busy(false);
+}
+
 void WatchDialog::on_wait() {
   if (waiting_) {
     return;
@@ -144,33 +159,38 @@ void WatchDialog::on_wait() {
   set_busy(true);
   status_->setText("Очікування запису… процес працює під наглядом.");
   append_log("Чекаємо запис у адресу…");
+  // Короткі wait_hit у таймері — event loop лишається живим (не busy-loop).
+  wait_timer_->start(0);
+}
 
-  for (;;) {
-    if (cancel_.load()) {
-      status_->setText(
-          "Очікування скасовано (процес може лишатись під ptrace)");
-      set_busy(false);
-      return;
-    }
-    auto hit = session_.wait_hit(200, &cancel_, &error);
-    if (hit) {
-      show_hit(*hit);
-      return;
-    }
-    if (cancel_.load()) {
-      status_->setText("Очікування скасовано");
-      set_busy(false);
-      return;
-    }
-    if (error == "Час очікування вичерпано") {
-      QApplication::processEvents();
-      continue;
-    }
-    append_log(QString::fromStdString(error.empty() ? "Немає хіта" : error));
-    status_->setText(QString::fromStdString(error.empty() ? "Готово" : error));
-    set_busy(false);
+void WatchDialog::on_wait_tick() {
+  if (!waiting_) {
     return;
   }
+  if (cancel_.load()) {
+    finish_wait(
+        "Очікування скасовано (процес може лишатись під ptrace)");
+    return;
+  }
+  std::string error;
+  auto hit = session_.wait_hit(50, &cancel_, &error);
+  if (hit) {
+    if (wait_timer_ != nullptr) {
+      wait_timer_->stop();
+    }
+    show_hit(*hit);
+    return;
+  }
+  if (cancel_.load()) {
+    finish_wait("Очікування скасовано");
+    return;
+  }
+  if (error == "Час очікування вичерпано") {
+    wait_timer_->start(0);
+    return;
+  }
+  append_log(QString::fromStdString(error.empty() ? "Немає хіта" : error));
+  finish_wait(QString::fromStdString(error.empty() ? "Готово" : error));
 }
 
 void WatchDialog::on_stop_wait() { cancel_.store(true); }
