@@ -97,11 +97,13 @@ bool DumpBook::capture_hits(int slot, const Scanner &scanner,
     if (!number) {
       continue;
     }
-    map[hit.address] =
-        number->is_float
-            ? number->real
-            : (number->is_signed ? static_cast<double>(number->integer)
-                                 : static_cast<double>(number->uinteger));
+    if (number->is_float) {
+      map[hit.address] = ExprNumber(number->real);
+    } else if (number->is_signed) {
+      map[hit.address] = ExprNumber::from_int(number->integer);
+    } else {
+      map[hit.address] = ExprNumber::from_uint(number->uinteger);
+    }
   }
   if (map.empty()) {
     if (error) {
@@ -155,7 +157,7 @@ ScanStatus DumpBook::refine_formula(Scanner &scanner,
     if (!formula_references_slot(formula, slot)) {
       continue;
     }
-    probe.emplace("M" + std::to_string(slot + 1), 0.0);
+    probe.emplace("M" + std::to_string(slot + 1), ExprNumber::from_int(0));
   }
   if (!eval_bool(formula, probe, error)) {
     status.message =

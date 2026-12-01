@@ -54,10 +54,12 @@ std::vector<std::byte> encode_from_number(const AddressEntry &entry,
 Number clamp_number(const Number &current, const Number *min,
                     const Number *max) {
   Number value = current;
-  if (min != nullptr && compare_numbers(value, *min) < 0) {
+  const int below = min == nullptr ? 0 : compare_numbers(value, *min);
+  if (min != nullptr && (below < 0 || below == 2)) {
     value = *min;
   }
-  if (max != nullptr && compare_numbers(value, *max) > 0) {
+  const int above = max == nullptr ? 0 : compare_numbers(value, *max);
+  if (max != nullptr && (above > 0 || above == 2)) {
     value = *max;
   }
   return value;

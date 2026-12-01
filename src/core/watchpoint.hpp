@@ -1,9 +1,11 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -29,6 +31,9 @@ struct WatchHit {
   int slot = -1;                // DR0..DR3
 };
 
+// true для ret/retf, включно з префіксами (rep ret = F3 C3, operand-size, REX).
+bool instruction_is_return(std::span<const std::byte> bytes);
+
 // Сесія ptrace: апаратні watchpoint на x86_64 (DR0..DR3).
 // Лише для процесу, до якого дозволений ptrace (зазвичай дочірній від GameX).
 class WatchSession {
@@ -53,7 +58,8 @@ public:
 
   bool resume(std::string *error);
   bool step(std::string *error);
-  // Крок до ret (C3/C2/CB/CA) або ліміту кроків.
+  // Крок до ret (C3/C2/CB/CA, включно з префіксами на кшталт F3 C3) або ліміту
+  // кроків.
   bool run_until_ret(int max_steps, std::string *error);
 
   // Чекає SIGTRAP від watchpoint. cancel==true → вихід.
@@ -79,7 +85,8 @@ private:
   bool read_insn_bytes(pid_t tid, std::uintptr_t rip,
                        std::vector<std::byte> *out, std::string *error) const;
   std::optional<WatchHit> capture_hit(pid_t tid, std::string *error);
-  bool wait_stop(pid_t *tid_out, int *status_out, int timeout_ms,
+  bool wait_stop(pid_t *tid_out, int *status_out,
+                 std::chrono::steady_clock::time_point deadline,
                  const std::atomic<bool> *cancel, std::string *error);
   unsigned long build_dr7() const;
   static int len_code(std::size_t size);

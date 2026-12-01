@@ -7,6 +7,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace gamex {
@@ -16,6 +17,11 @@ struct ModuleInfo {
     std::string path;
     std::uintptr_t base = 0;
     std::uintptr_t end = 0;
+    // Реальні відображення файлу. base/end — опукла оболонка, у дірці
+    // між сегментами адреса модулю не належить.
+    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> segments;
+
+    bool contains(std::uintptr_t address) const;
 };
 
 class ModuleMap {

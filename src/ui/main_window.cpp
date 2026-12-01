@@ -289,11 +289,11 @@ void MainWindow::build_ui() {
       "після зміни значення <i>в грі</i>. Повторюйте, поки адрес мало.</p>");
   undo_refine_button_ = new QPushButton("Скасувати відсів", this);
   undo_refine_button_->setToolTip(
-      "Повернути список збігів до стану перед останнім «Відсіяти» "
-      "або формулою (один крок)");
+      "Один крок назад: список збігів або знімок після «Невідоме значення»");
   undo_refine_button_->setWhatsThis(
-      "<b>Скасувати відсів</b><p>Повертає список збігів на один крок назад "
-      "(Ctrl+Z). Це не те саме, що «Скинути пошук».</p>");
+      "<b>Скасувати відсів</b><p>Повертає попередній список збігів. "
+      "Після першого відсіву «Невідоме значення» повертає знімок, "
+      "щоб відсіяти знову (Ctrl+Z). Це не «Скинути пошук».</p>");
   undo_refine_button_->setEnabled(false);
   stop_button_ = new QPushButton("Стоп", this);
   stop_button_->setEnabled(false);
@@ -842,8 +842,8 @@ void MainWindow::build_menus() {
   connect(help_action, &QAction::triggered, this, &MainWindow::open_help);
   QAction *whats_this = QWhatsThis::createAction(this);
   whats_this->setText("Що це?");
-  whats_this->setToolTip(
-      "Клацніть кнопку або поле — з’явиться коротке пояснення (також Shift+F1)");
+  whats_this->setToolTip("Клацніть кнопку або поле — з’явиться коротке "
+                         "пояснення (також Shift+F1)");
   help_menu->addAction(whats_this);
   help_menu->addSeparator();
   auto *about_action = help_menu->addAction("Про програму…");
@@ -1041,8 +1041,7 @@ void MainWindow::launch_process() {
 
   connect(browse, &QPushButton::clicked, &dialog, [path_edit, &dialog] {
     const QString path = QFileDialog::getOpenFileName(
-        &dialog, "Обрати виконуваний файл", path_edit->text(),
-        "Усі файли (*)");
+        &dialog, "Обрати виконуваний файл", path_edit->text(), "Усі файли (*)");
     if (!path.isEmpty()) {
       path_edit->setText(path);
     }
@@ -1056,9 +1055,8 @@ void MainWindow::launch_process() {
   form->addRow("Файл:", path_row);
   form->addRow("Аргументи:", args_edit);
 
-  auto *buttons =
-      new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel,
-                           &dialog);
+  auto *buttons = new QDialogButtonBox(
+      QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
   buttons->button(QDialogButtonBox::Ok)->setText("Запустити");
   buttons->button(QDialogButtonBox::Cancel)->setText("Скасувати");
   connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
@@ -1348,9 +1346,14 @@ void MainWindow::apply_reset_scan() {
 void MainWindow::remember_refine_undo() {
   refine_undo_.clear();
   have_refine_undo_ = false;
-  if (!scanner_ || scanner_->hit_count() == 0) {
+  if (!scanner_) {
     return;
   }
+  if (scanner_->hit_count() == 0) {
+    have_refine_undo_ = scanner_->arm_snapshot_undo();
+    return;
+  }
+  scanner_->discard_snapshot_undo();
   refine_undo_ = scanner_->hits();
   have_refine_undo_ = !refine_undo_.empty();
 }
@@ -1358,6 +1361,9 @@ void MainWindow::remember_refine_undo() {
 void MainWindow::clear_refine_undo() {
   refine_undo_.clear();
   have_refine_undo_ = false;
+  if (scanner_) {
+    scanner_->discard_snapshot_undo();
+  }
 }
 
 void MainWindow::undo_refine() {
@@ -1365,13 +1371,25 @@ void MainWindow::undo_refine() {
     write_status("Зачекайте завершення пошуку");
     return;
   }
-  if (!scanner_ || !have_refine_undo_ || refine_undo_.empty()) {
+  if (!scanner_ || !have_refine_undo_) {
     write_status("Немає відсіву для скасування");
+    return;
+  }
+  if (refine_undo_.empty()) {
+    if (!scanner_->restore_snapshot_undo()) {
+      have_refine_undo_ = false;
+      write_status("Немає відсіву для скасування");
+      return;
+    }
+    have_refine_undo_ = false;
+    show_hits();
+    write_status("Відсів скасовано — знову знімок для відсіву");
+    update_scan_controls();
     return;
   }
   const std::size_t restored = refine_undo_.size();
   scanner_->replace_hits(std::move(refine_undo_));
-  clear_refine_undo();
+  have_refine_undo_ = false;
   show_hits();
   write_status(QString("Відсів скасовано — знову %1 збігів")
                    .arg(static_cast<qulonglong>(restored)));
@@ -1528,8 +1546,11 @@ void MainWindow::show_hits() {
 
   if (hits_hint_ != nullptr) {
     if (total == 0) {
-      hits_hint_->setText(
-          "Збігів немає. Змініть умову або скиньте пошук і спробуйте знову.");
+      hits_hint_->setText(scanner_->has_snapshot()
+                              ? "Знімок на місці. Змініть значення в грі і "
+                                "натисніть «Відсіяти»."
+                              : "Збігів немає. Змініть умову або скиньте пошук "
+                                "і спробуйте знову.");
     } else if (filtering && matched == 0) {
       hits_hint_->setText(
           QString("Фільтр не знайшов збігів серед %1 адрес. Очистіть поле "
@@ -1789,9 +1810,9 @@ void MainWindow::show_entries() {
     table_->setItem(row, ColAddress, address);
     auto *type = new QTableWidgetItem(value_type_label(entry.type));
     type->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
-    type->setToolTip(QString::fromUtf8(value_type_name(entry.type).data(),
-                                       static_cast<int>(
-                                           value_type_name(entry.type).size())));
+    type->setToolTip(QString::fromUtf8(
+        value_type_name(entry.type).data(),
+        static_cast<int>(value_type_name(entry.type).size())));
     table_->setItem(row, ColType, type);
     table_->setItem(
         row, ColClampMin,
@@ -3116,13 +3137,11 @@ void MainWindow::on_scan_completed() {
   }
   if (was_formula) {
     show_hits();
-    const QString formula = formula_edit_ != nullptr
-                                ? formula_edit_->text().trimmed()
-                                : QString();
-    const QString message =
-        QString("Формула «%1»: залишилось %2")
-            .arg(formula)
-            .arg(static_cast<qulonglong>(status.hit_count));
+    const QString formula =
+        formula_edit_ != nullptr ? formula_edit_->text().trimmed() : QString();
+    const QString message = QString("Формула «%1»: залишилось %2")
+                                .arg(formula)
+                                .arg(static_cast<qulonglong>(status.hit_count));
     progress_->setFormat(message);
     statusBar()->showMessage(message);
     update_scan_controls();

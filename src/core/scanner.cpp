@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <utility>
 
@@ -12,17 +13,22 @@
 namespace gamex {
 namespace {
 
-std::size_t value_width(const ScanQuery &query) {
+std::size_t value_width(const ScanQuery &query, std::uint32_t known_width = 0) {
   if (query.op == CompareOp::Unknown) {
     return 0;
   }
   if (is_fixed_width(query.type)) {
     return fixed_width(query.type);
   }
+  if ((query.op == CompareOp::Changed || query.op == CompareOp::Unchanged) &&
+      query.value.bytes.empty() && known_width != 0) {
+    return known_width;
+  }
   return query.value.bytes.size();
 }
 
-std::uintptr_t align_up(std::uintptr_t address, std::size_t alignment) {
+std::optional<std::uintptr_t> align_up(std::uintptr_t address,
+                                       std::size_t alignment) {
   if (alignment <= 1) {
     return address;
   }
@@ -30,7 +36,27 @@ std::uintptr_t align_up(std::uintptr_t address, std::size_t alignment) {
   if (remainder == 0) {
     return address;
   }
-  return address + (alignment - remainder);
+  const std::uintptr_t bump = alignment - remainder;
+  if (address > std::numeric_limits<std::uintptr_t>::max() - bump) {
+    return std::nullopt;
+  }
+  return address + bump;
+}
+
+bool span_fits(std::uintptr_t address, std::size_t width,
+               std::uintptr_t limit) {
+  if (address > std::numeric_limits<std::uintptr_t>::max() - width) {
+    return false;
+  }
+  return address + width <= limit;
+}
+
+bool advance(std::uintptr_t &address, std::size_t alignment) {
+  if (alignment > std::numeric_limits<std::uintptr_t>::max() - address) {
+    return false;
+  }
+  address += alignment;
+  return true;
 }
 
 bool bytes_equal(const std::byte *data,
@@ -46,14 +72,24 @@ bool numeric_relation(CompareOp op, const Number &current, const Number &bound,
   case CompareOp::Greater:
     return order > 0;
   case CompareOp::GreaterOrEqual:
-    return order >= 0;
+    return order >= 0 && order != 2;
   case CompareOp::Less:
     return order < 0;
   case CompareOp::LessOrEqual:
     return order <= 0;
-  case CompareOp::Between:
-    return upper != nullptr && order >= 0 &&
-           compare_numbers(current, *upper) <= 0;
+  case CompareOp::Between: {
+    if (upper == nullptr || order == 2) {
+      return false;
+    }
+    const Number *low = &bound;
+    const Number *high = upper;
+    if (compare_numbers(*low, *high) > 0) {
+      std::swap(low, high);
+    }
+    const int above_low = compare_numbers(current, *low);
+    const int below_high = compare_numbers(current, *high);
+    return above_low >= 0 && above_low != 2 && below_high <= 0;
+  }
   default:
     return false;
   }
@@ -61,8 +97,8 @@ bool numeric_relation(CompareOp op, const Number &current, const Number &bound,
 
 bool masked_equal(const std::byte *data, const std::vector<std::byte> &bytes,
                   const std::vector<std::byte> &mask) {
-  if (bytes.size() != mask.size()) {
-    return bytes_equal(data, bytes);
+  if (bytes.size() != mask.size() || bytes.empty()) {
+    return false;
   }
   for (std::size_t i = 0; i < bytes.size(); ++i) {
     if (mask[i] == std::byte{0x00}) {
@@ -172,9 +208,16 @@ bool matches_previous(const ScanQuery &query, const std::byte *previous,
       diff.uinteger = hi - lo;
       return diff.uinteger == delta->uinteger;
     }
-    diff.is_signed = true;
-    diff.integer = std::llabs(now->integer - before->integer);
-    return diff.integer == delta->integer;
+    if (delta->integer < 0) {
+      return false;
+    }
+    // |a-b| для будь-яких int64 вміщується в uint64; віднімання в int64 — UB.
+    const auto abs_diff = now->integer >= before->integer
+                              ? static_cast<std::uint64_t>(now->integer) -
+                                    static_cast<std::uint64_t>(before->integer)
+                              : static_cast<std::uint64_t>(before->integer) -
+                                    static_cast<std::uint64_t>(now->integer);
+    return abs_diff == static_cast<std::uint64_t>(delta->integer);
   }
   default:
     return matches_current(query, data, width);
@@ -196,12 +239,50 @@ bool keep_going(const ScanControl &control, std::uint64_t scanned,
 
 Scanner::Scanner(ProcessMemory &memory) : memory_(&memory) {}
 
+void Scanner::discard_snapshot_undo() {
+  undo_snapshots_.clear();
+  snapshot_undo_armed_ = false;
+  snapshot_undo_ready_ = false;
+}
+
+bool Scanner::arm_snapshot_undo() {
+  if (snapshots_.empty() || !addresses_.empty()) {
+    return false;
+  }
+  discard_snapshot_undo();
+  snapshot_undo_armed_ = true;
+  return true;
+}
+
+bool Scanner::restore_snapshot_undo() {
+  if (snapshot_undo_ready_) {
+    addresses_.clear();
+    previous_.clear();
+    width_ = 0;
+    truncated_ = false;
+    snapshots_ = std::move(undo_snapshots_);
+    snapshot_undo_ready_ = false;
+    snapshot_undo_armed_ = false;
+    return !snapshots_.empty();
+  }
+  if (snapshot_undo_armed_ && !snapshots_.empty()) {
+    addresses_.clear();
+    previous_.clear();
+    width_ = 0;
+    truncated_ = false;
+    snapshot_undo_armed_ = false;
+    return true;
+  }
+  return false;
+}
+
 void Scanner::reset() {
   addresses_.clear();
   previous_.clear();
   width_ = 0;
   snapshots_.clear();
   truncated_ = false;
+  discard_snapshot_undo();
 }
 
 void Scanner::replace_hits(std::vector<ScanHit> hits) {
@@ -210,6 +291,7 @@ void Scanner::replace_hits(std::vector<ScanHit> hits) {
   width_ = 0;
   truncated_ = false;
   snapshots_.clear();
+  discard_snapshot_undo();
   for (ScanHit &hit : hits) {
     if (hit.previous.empty()) {
       continue;
@@ -296,13 +378,18 @@ std::vector<Scanner::Slice> Scanner::slices_for(const ScanQuery &query,
 }
 
 ScanStatus Scanner::scan(const ScanQuery &query, const ScanControl &control) {
-  reset();
   if (memory_ == nullptr || !memory_->alive()) {
     ScanStatus status;
     status.message = "Процес недоступний";
     return status;
   }
+  if (query.alignment == 0) {
+    ScanStatus status;
+    status.message = "Порожнє значення або нульове вирівнювання";
+    return status;
+  }
   if (query.op == CompareOp::Unknown) {
+    reset();
     return scan_unknown(query, control);
   }
   if (relative_op(query.op) || query.op == CompareOp::NotEqual) {
@@ -313,7 +400,7 @@ ScanStatus Scanner::scan(const ScanQuery &query, const ScanControl &control) {
     return status;
   }
   const std::size_t width = value_width(query);
-  if (width == 0 || query.alignment == 0) {
+  if (width == 0) {
     ScanStatus status;
     status.message = "Порожнє значення або нульове вирівнювання";
     return status;
@@ -334,6 +421,7 @@ ScanStatus Scanner::scan(const ScanQuery &query, const ScanControl &control) {
     status.message = "Верхня межа діапазону не зібрана";
     return status;
   }
+  reset();
   return scan_values(query, control);
 }
 
@@ -453,16 +541,21 @@ ScanStatus Scanner::scan_values(const ScanQuery &query,
       any_read = true;
       const std::size_t total = carry + io.transferred;
       const std::uintptr_t base = cursor - carry;
-      if (total >= width) {
-        for (std::uintptr_t address = align_up(base, query.alignment);
-             address + width <= base + total && !truncated_;
-             address += query.alignment) {
-          const std::byte *data = window.data() + (address - base);
-          if (!matches_current(query, data, width)) {
-            continue;
-          }
-          if (!push_hit(address, data, width)) {
-            break;
+      if (total >= width &&
+          base <= std::numeric_limits<std::uintptr_t>::max() - total) {
+        const auto aligned = align_up(base, query.alignment);
+        const std::uintptr_t limit = base + total;
+        if (aligned) {
+          for (std::uintptr_t address = *aligned;
+               span_fits(address, width, limit) && !truncated_;) {
+            const std::byte *data = window.data() + (address - base);
+            if (matches_current(query, data, width) &&
+                !push_hit(address, data, width)) {
+              break;
+            }
+            if (!advance(address, query.alignment)) {
+              break;
+            }
           }
         }
       }
@@ -504,7 +597,6 @@ ScanStatus Scanner::scan_values(const ScanQuery &query,
 ScanStatus Scanner::scan_structure(const StructureTemplate &tmpl,
                                    const ScanQuery &region,
                                    const ScanControl &control) {
-  reset();
   ScanStatus status;
   if (memory_ == nullptr || !memory_->alive()) {
     status.message = "Процес недоступний";
@@ -515,6 +607,7 @@ ScanStatus Scanner::scan_structure(const StructureTemplate &tmpl,
     status.message = error;
     return status;
   }
+  reset();
   const std::size_t span = tmpl.span();
   const std::size_t alignment = region.alignment == 0 ? 1 : region.alignment;
   width_ = static_cast<std::uint32_t>(span);
@@ -550,16 +643,21 @@ ScanStatus Scanner::scan_structure(const StructureTemplate &tmpl,
       any_read = true;
       const std::size_t total = carry + io.transferred;
       const std::uintptr_t base = cursor - carry;
-      if (total >= span) {
-        for (std::uintptr_t address = align_up(base, alignment);
-             address + span <= base + total && !truncated_;
-             address += alignment) {
-          const std::byte *data = window.data() + (address - base);
-          if (!structure_matches(tmpl, data, span)) {
-            continue;
-          }
-          if (!push_hit(address, data, span)) {
-            break;
+      if (total >= span &&
+          base <= std::numeric_limits<std::uintptr_t>::max() - total) {
+        const auto aligned = align_up(base, alignment);
+        const std::uintptr_t limit = base + total;
+        if (aligned) {
+          for (std::uintptr_t address = *aligned;
+               span_fits(address, span, limit) && !truncated_;) {
+            const std::byte *data = window.data() + (address - base);
+            if (structure_matches(tmpl, data, span) &&
+                !push_hit(address, data, span)) {
+              break;
+            }
+            if (!advance(address, alignment)) {
+              break;
+            }
           }
         }
       }
@@ -618,7 +716,7 @@ ScanStatus Scanner::refine(const ScanQuery &query, const ScanControl &control) {
     status.message = "Спочатку виконайте пошук";
     return status;
   }
-  const std::size_t width = value_width(query);
+  const std::size_t width = value_width(query, width_);
   if (width == 0 || width != width_) {
     ScanStatus status;
     status.message = "Ширина значення не збігається з попереднім пошуком";
@@ -704,7 +802,7 @@ ScanStatus Scanner::refine_hits(const ScanQuery &query,
 ScanStatus Scanner::refine_snapshot(const ScanQuery &query,
                                     const ScanControl &control) {
   ScanStatus status;
-  const std::size_t width = value_width(query);
+  const std::size_t width = value_width(query, width_);
   if (width == 0 || query.alignment == 0) {
     status.message = "Порожнє значення або нульове вирівнювання";
     return status;
@@ -759,21 +857,26 @@ ScanStatus Scanner::refine_snapshot(const ScanQuery &query,
       }
       const std::uintptr_t base = snapshot.base + offset;
       const std::size_t readable = std::min(io.transferred, want);
-      for (std::uintptr_t address = align_up(base, query.alignment);
-           address + width <= base + readable && !truncated_;
-           address += query.alignment) {
-        const std::size_t local = static_cast<std::size_t>(address - base);
-        const std::size_t absolute = offset + local;
-        if (absolute + width > snapshot.data.size()) {
-          break;
-        }
-        const std::byte *previous = snapshot.data.data() + absolute;
-        const std::byte *current = live.data() + local;
-        if (!matches_previous(query, previous, current, width)) {
-          continue;
-        }
-        if (!push_hit(address, current, width)) {
-          break;
+      const auto aligned = align_up(base, query.alignment);
+      if (aligned &&
+          base <= std::numeric_limits<std::uintptr_t>::max() - readable) {
+        const std::uintptr_t limit = base + readable;
+        for (std::uintptr_t address = *aligned;
+             span_fits(address, width, limit) && !truncated_;) {
+          const std::size_t local = static_cast<std::size_t>(address - base);
+          const std::size_t absolute = offset + local;
+          if (absolute + width > snapshot.data.size()) {
+            break;
+          }
+          const std::byte *previous = snapshot.data.data() + absolute;
+          const std::byte *current = live.data() + local;
+          if (matches_previous(query, previous, current, width) &&
+              !push_hit(address, current, width)) {
+            break;
+          }
+          if (!advance(address, query.alignment)) {
+            break;
+          }
         }
       }
       const std::size_t step =
@@ -789,6 +892,11 @@ ScanStatus Scanner::refine_snapshot(const ScanQuery &query,
     }
   }
 
+  if (snapshot_undo_armed_) {
+    undo_snapshots_ = std::move(snapshots_);
+    snapshot_undo_armed_ = false;
+    snapshot_undo_ready_ = !undo_snapshots_.empty();
+  }
   snapshots_.clear();
   status.ok = true;
   status.truncated = truncated_;

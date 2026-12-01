@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/expression.hpp"
 #include "core/process_memory.hpp"
 #include "core/scanner.hpp"
 #include "core/value_codec.hpp"
@@ -27,7 +28,7 @@ public:
                               Endian endian, std::string_view formula, std::string* error) const;
 
 private:
-    std::array<std::unordered_map<std::uintptr_t, double>, kDumpSlots> slots_{};
+    std::array<std::unordered_map<std::uintptr_t, ExprNumber>, kDumpSlots> slots_{};
 };
 
 }  // namespace gamex

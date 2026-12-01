@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 #include <sstream>
 #include <unordered_set>
 
@@ -161,10 +162,30 @@ std::optional<std::uintptr_t> PointerScanner::resolve(const ProcessMemory& memor
             }
             return std::nullopt;
         }
+        if (step == std::numeric_limits<std::int64_t>::min()) {
+            if (error) {
+                *error = "Зсув вказівника поза діапазоном";
+            }
+            return std::nullopt;
+        }
         if (step >= 0) {
-            address = *pointer + static_cast<std::uintptr_t>(step);
+            const auto bump = static_cast<std::uintptr_t>(step);
+            if (*pointer > std::numeric_limits<std::uintptr_t>::max() - bump) {
+                if (error) {
+                    *error = "Зсув вказівника виходить за межі адреси";
+                }
+                return std::nullopt;
+            }
+            address = *pointer + bump;
         } else {
-            address = *pointer - static_cast<std::uintptr_t>(-step);
+            const auto mag = static_cast<std::uintptr_t>(-step);
+            if (*pointer < mag) {
+                if (error) {
+                    *error = "Зсув вказівника виходить за межі адреси";
+                }
+                return std::nullopt;
+            }
+            address = *pointer - mag;
         }
     }
     return address;
@@ -285,7 +306,11 @@ std::string format_binding(std::string_view module, std::uintptr_t static_offset
         if (step > 0) {
             out << '+' << hex_offset(static_cast<std::uintptr_t>(step));
         } else if (step < 0) {
-            out << '-' << hex_offset(static_cast<std::uintptr_t>(-step));
+            const auto magnitude =
+                step == std::numeric_limits<std::int64_t>::min()
+                    ? (static_cast<std::uint64_t>(1) << 63)
+                    : static_cast<std::uint64_t>(-step);
+            out << '-' << hex_offset(static_cast<std::uintptr_t>(magnitude));
         }
     }
     return out.str();

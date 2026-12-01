@@ -401,9 +401,21 @@ std::optional<EncodedValue> encode_f64(ValueType type, Endian endian,
     }
     return std::nullopt;
   }
+  if (!std::isfinite(value)) {
+    if (error) {
+      *error = "Число не є скінченним";
+    }
+    return std::nullopt;
+  }
   EncodedValue encoded;
   if (type == ValueType::Float32) {
     const float narrow = static_cast<float>(value);
+    if (!std::isfinite(narrow)) {
+      if (error) {
+        *error = "Число поза діапазоном float32";
+      }
+      return std::nullopt;
+    }
     static_assert(sizeof(float) == 4);
     std::uint32_t bits = 0;
     std::memcpy(&bits, &narrow, sizeof(bits));
@@ -592,6 +604,13 @@ std::string decode_text(ValueType type, Endian endian,
 
 int compare_numbers(const Number &left, const Number &right) {
   if (left.is_float || right.is_float) {
+    if (std::isnan(left.real) || std::isnan(right.real)) {
+      if (std::isnan(left.real) && std::isnan(right.real)) {
+        return 0;
+      }
+      // Не впорядковано: ні більше, ні менше, ні рівне.
+      return 2;
+    }
     if (left.real < right.real) {
       return -1;
     }

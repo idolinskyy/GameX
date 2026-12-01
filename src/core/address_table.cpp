@@ -1,5 +1,6 @@
 #include "core/address_table.hpp"
 
+#include <cctype>
 #include <charconv>
 #include <fstream>
 #include <sstream>
@@ -80,20 +81,37 @@ std::string offsets_to_text(const std::vector<std::int64_t>& offsets) {
     return out.str();
 }
 
-std::vector<std::int64_t> offsets_from_text(std::string_view text) {
+std::optional<std::vector<std::int64_t>> offsets_from_text(std::string_view text,
+                                                          std::string* error) {
     std::vector<std::int64_t> offsets;
     if (text.empty() || text == "-") {
         return offsets;
     }
     std::size_t start = 0;
-    while (start < text.size()) {
+    while (start <= text.size()) {
         const auto comma = text.find(',', start);
-        const auto part = text.substr(start, comma == std::string_view::npos ? text.npos : comma - start);
+        auto part = text.substr(start, comma == std::string_view::npos ? text.npos : comma - start);
+        while (!part.empty() && std::isspace(static_cast<unsigned char>(part.front()))) {
+            part.remove_prefix(1);
+        }
+        while (!part.empty() && std::isspace(static_cast<unsigned char>(part.back()))) {
+            part.remove_suffix(1);
+        }
+        if (part.empty()) {
+            if (error) {
+                *error = "Некоректний pointer_offsets";
+            }
+            return std::nullopt;
+        }
         std::int64_t value = 0;
         const auto result = std::from_chars(part.data(), part.data() + part.size(), value);
-        if (result.ec == std::errc{} && result.ptr == part.data() + part.size()) {
-            offsets.push_back(value);
+        if (result.ec != std::errc{} || result.ptr != part.data() + part.size()) {
+            if (error) {
+                *error = "Некоректний pointer_offsets";
+            }
+            return std::nullopt;
         }
+        offsets.push_back(value);
         if (comma == std::string_view::npos) {
             break;
         }
@@ -292,12 +310,18 @@ bool AddressTable::load(const std::string& path, std::string* error) {
     std::string pending_value;
     auto flush_value = [&](AddressEntry& entry) {
         if (pending_value.empty()) {
-            return;
+            return true;
         }
         std::string encode_error;
-        if (auto encoded = encode_text(entry.type, entry.endian, pending_value, &encode_error)) {
-            entry.frozen_value = std::move(encoded->bytes);
+        auto encoded = encode_text(entry.type, entry.endian, pending_value, &encode_error);
+        if (!encoded) {
+            if (error != nullptr && error->empty()) {
+                *error = encode_error.empty() ? "Некоректне значення в таблиці" : encode_error;
+            }
+            return false;
         }
+        entry.frozen_value = std::move(encoded->bytes);
+        return true;
     };
 
     while (std::getline(input, line)) {
@@ -306,7 +330,9 @@ bool AddressTable::load(const std::string& path, std::string* error) {
         }
         if (line == "---") {
             if (in_entry) {
-                flush_value(current);
+                if (!flush_value(current)) {
+                    return false;
+                }
                 pending_value.clear();
             }
             finish();
@@ -390,7 +416,11 @@ bool AddressTable::load(const std::string& path, std::string* error) {
                 current.static_offset = *offset;
             }
         } else if (key == "pointer_offsets") {
-            current.pointer_offsets = offsets_from_text(value);
+            const auto offsets = offsets_from_text(value, error);
+            if (!offsets) {
+                return false;
+            }
+            current.pointer_offsets = *offsets;
         } else if (key == "emulator") {
             current.emulator = value == "-" ? std::string{} : value;
         } else if (key == "guest_address") {
@@ -407,7 +437,9 @@ bool AddressTable::load(const std::string& path, std::string* error) {
         }
     }
     if (in_entry) {
-        flush_value(current);
+        if (!flush_value(current)) {
+            return false;
+        }
         finish();
     }
     entries_ = std::move(loaded);

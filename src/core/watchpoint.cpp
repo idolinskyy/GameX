@@ -23,11 +23,6 @@ std::string errno_message(const char *what) {
   return std::string(what) + ": " + std::strerror(errno);
 }
 
-bool is_ret_opcode(std::byte op) {
-  const auto v = static_cast<unsigned>(op);
-  return v == 0xc3 || v == 0xc2 || v == 0xcb || v == 0xca;
-}
-
 // g++ не дозволяє offsetof(user, u_debugreg[i]) зі змінним індексом.
 std::size_t debugreg_user_offset(int index) {
   return offsetof(user, u_debugreg) +
@@ -35,6 +30,37 @@ std::size_t debugreg_user_offset(int index) {
 }
 
 } // namespace
+
+bool instruction_is_return(std::span<const std::byte> bytes) {
+  auto legacy_prefix = [](unsigned opcode) {
+    switch (opcode) {
+    case 0xF0:
+    case 0xF2:
+    case 0xF3:
+    case 0x2E:
+    case 0x36:
+    case 0x3E:
+    case 0x26:
+    case 0x64:
+    case 0x65:
+    case 0x66:
+    case 0x67:
+      return true;
+    default:
+      return opcode >= 0x40 && opcode <= 0x4F;
+    }
+  };
+  std::size_t index = 0;
+  while (index < bytes.size() &&
+         legacy_prefix(static_cast<unsigned>(bytes[index]))) {
+    ++index;
+  }
+  if (index >= bytes.size()) {
+    return false;
+  }
+  const auto opcode = static_cast<unsigned>(bytes[index]);
+  return opcode == 0xC3 || opcode == 0xC2 || opcode == 0xCB || opcode == 0xCA;
+}
 
 WatchSession::~WatchSession() { detach(); }
 
@@ -418,13 +444,10 @@ std::optional<WatchHit> WatchSession::capture_hit(pid_t tid,
   return hit;
 }
 
-bool WatchSession::wait_stop(pid_t *tid_out, int *status_out, int timeout_ms,
-                             const std::atomic<bool> *cancel,
-                             std::string *error) {
-  const auto deadline =
-      std::chrono::steady_clock::now() +
-      (timeout_ms < 0 ? std::chrono::steady_clock::duration::max()
-                      : std::chrono::milliseconds(timeout_ms));
+bool WatchSession::wait_stop(
+    pid_t *tid_out, int *status_out,
+    std::chrono::steady_clock::time_point deadline, const std::atomic<bool> *cancel,
+    std::string *error) {
   for (;;) {
     if (cancel && cancel->load()) {
       if (error) {
@@ -464,7 +487,7 @@ bool WatchSession::wait_stop(pid_t *tid_out, int *status_out, int timeout_ms,
       }
       return false;
     }
-    if (timeout_ms >= 0 && std::chrono::steady_clock::now() >= deadline) {
+    if (std::chrono::steady_clock::now() >= deadline) {
       if (error) {
         *error = "Час очікування вичерпано";
       }
@@ -488,10 +511,14 @@ std::optional<WatchHit> WatchSession::wait_hit(int timeout_ms,
       return std::nullopt;
     }
   }
+  const auto deadline =
+      timeout_ms < 0 ? std::chrono::steady_clock::time_point::max()
+                     : std::chrono::steady_clock::now() +
+                           std::chrono::milliseconds(timeout_ms);
   for (;;) {
     pid_t tid = -1;
     int status = 0;
-    if (!wait_stop(&tid, &status, timeout_ms, cancel, error)) {
+    if (!wait_stop(&tid, &status, deadline, cancel, error)) {
       return std::nullopt;
     }
     if (WIFEXITED(status) || WIFSIGNALED(status)) {
@@ -567,7 +594,9 @@ bool WatchSession::step(std::string *error) {
   stopped_ = false;
   pid_t stopped_tid = -1;
   int status = 0;
-  if (!wait_stop(&stopped_tid, &status, 5000, nullptr, error)) {
+  if (!wait_stop(&stopped_tid, &status,
+                 std::chrono::steady_clock::now() + std::chrono::seconds(5),
+                 nullptr, error)) {
     return false;
   }
   stopped_ = true;
@@ -602,7 +631,7 @@ bool WatchSession::run_until_ret(int max_steps, std::string *error) {
       }
       return false;
     }
-    if (is_ret_opcode(last_hit_->bytes.front())) {
+    if (instruction_is_return(last_hit_->bytes)) {
       return true;
     }
     if (!step(error)) {

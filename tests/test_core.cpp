@@ -21,7 +21,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <limits>
 #include <random>
 #include <string>
 #include <vector>
@@ -1046,15 +1048,17 @@ void test_dump_formula_success() {
   expect(scanned.ok && scanned.hit_count >= 2, "found both dump slots");
 
   gamex::DumpBook book;
-  expect(book.capture_hits(0, scanner, *memory, exact.type, exact.endian, &error),
-         error.empty() ? "capture M1 both equal" : error);
+  expect(
+      book.capture_hits(0, scanner, *memory, exact.type, exact.endian, &error),
+      error.empty() ? "capture M1 both equal" : error);
 
   (*pair)[0] = 700099; // changed; [1] stays 700001
-  expect(book.capture_hits(1, scanner, *memory, exact.type, exact.endian, &error),
-         error.empty() ? "capture M2 after change" : error);
+  expect(
+      book.capture_hits(1, scanner, *memory, exact.type, exact.endian, &error),
+      error.empty() ? "capture M2 after change" : error);
 
-  const auto refined = book.refine_formula(
-      scanner, *memory, exact.type, exact.endian, "(M1<>M2)", &error);
+  const auto refined = book.refine_formula(scanner, *memory, exact.type,
+                                           exact.endian, "(M1<>M2)", &error);
   expect(refined.ok,
          refined.message.empty() ? "formula refine ok" : refined.message);
   expect(refined.hit_count == 1, "formula keeps only changed address");
@@ -1092,7 +1096,8 @@ void test_between_filter() {
                                 "50", nullptr);
   auto high = gamex::encode_text(gamex::ValueType::Int32, gamex::Endian::Little,
                                  "60", nullptr);
-  expect(static_cast<bool>(low) && static_cast<bool>(high), "encode between bounds");
+  expect(static_cast<bool>(low) && static_cast<bool>(high),
+         "encode between bounds");
   between.value = *low;
   between.upper = *high;
   const auto status = scanner.scan(between, {});
@@ -1107,7 +1112,8 @@ void test_between_filter() {
 
   *slot = 61;
   const auto refined = scanner.refine(between);
-  expect(refined.ok, refined.message.empty() ? "refine between" : refined.message);
+  expect(refined.ok,
+         refined.message.empty() ? "refine between" : refined.message);
   found = false;
   for (const auto &hit : scanner.hits()) {
     if (hit.address == reinterpret_cast<std::uintptr_t>(slot.get())) {
@@ -1291,6 +1297,399 @@ void test_replace_hits_undo() {
          "undo restores middle bytes");
 }
 
+void test_expression_exactness() {
+  std::string error;
+  const auto half = gamex::eval_i64("5/2", {}, &error);
+  expect(half && *half == 2, "integer 5/2 truncates to 2");
+  const auto neg_half = gamex::eval_i64("-5/2", {}, &error);
+  expect(neg_half && *neg_half == -2, "integer -5/2 truncates toward zero");
+  const auto real_half = gamex::eval_f64("5/2", {}, &error);
+  expect(real_half && std::fabs(*real_half - 2.5) < 1e-12, "float 5/2 is 2.5");
+
+  const auto product = gamex::eval_i64("100*10", {}, &error);
+  expect(product && *product == 1000, "100*10 stays 1000");
+  const auto xored = gamex::eval_i64("100 xor 1", {}, &error);
+  expect(xored && *xored == 101, "100 xor 1 stays 101");
+
+  const auto wide = gamex::eval_i64("0x1000000000000001+1", {}, &error);
+  expect(wide && *wide == 0x1000000000000002ll,
+         error.empty() ? "hex above 2^53 stays exact" : error);
+  const auto shifted = gamex::eval_i64("1 shl 63", {}, &error);
+  expect(shifted && *shifted == std::numeric_limits<std::int64_t>::min(),
+         "1 shl 63 is the sign bit");
+  expect(!gamex::eval_i64("1 shl 64", {}, &error), "shl 64 is rejected");
+  expect(!gamex::eval_i64("1 shl -1", {}, &error),
+         "negative shift is rejected");
+  expect(!gamex::eval_i64("5 % 0", {}, &error), "mod zero is rejected");
+  expect(!gamex::eval_i64("5 / 0", {}, &error), "div zero is rejected");
+
+  const auto bit_not = gamex::eval_i64("~1", {}, &error);
+  expect(bit_not && *bit_not == ~std::int64_t{1}, "tilde is bitwise not");
+  const auto not_true =
+      gamex::eval_bool("NOT (M1=M2)", {{"M1", 5}, {"M2", 5}}, &error);
+  const auto not_false =
+      gamex::eval_bool("NOT (M1=M2)", {{"M1", 5}, {"M2", 6}}, &error);
+  expect(not_true && !*not_true, "NOT of a true comparison is false");
+  expect(not_false && *not_false, "NOT of a false comparison is true");
+  const auto lower = gamex::eval_bool("m1<>m2", {{"M1", 1}, {"M2", 2}}, &error);
+  expect(lower && *lower, "snapshot names are case-insensitive");
+
+  expect(!gamex::looks_like_expression("1e-10"),
+         "scientific literal is not an expression");
+  expect(gamex::looks_like_expression("1e-10*2"),
+         "scientific times factor is an expression");
+  const auto sci = gamex::eval_f64("1e-10*2", {}, &error);
+  expect(sci && std::fabs(*sci - 2e-10) < 1e-18, "1e-10*2");
+
+  auto plain = gamex::prepare_search_value(
+      gamex::ValueType::Float64, gamex::Endian::Little, "1.5e2", &error);
+  auto plain_number =
+      plain ? gamex::decode_number(gamex::ValueType::Float64,
+                                   gamex::Endian::Little, plain->value.bytes)
+            : std::nullopt;
+  expect(plain_number && std::fabs(plain_number->real - 150.0) < 1e-9,
+         "1.5e2 encodes as 150");
+  auto tiny = gamex::prepare_search_value(
+      gamex::ValueType::Float64, gamex::Endian::Little, "1e-10", &error);
+  expect(tiny.has_value(), error.empty() ? "1e-10 encodes" : error);
+  auto overflow = gamex::prepare_search_value(
+      gamex::ValueType::Float32, gamex::Endian::Little, "1e39", &error);
+  expect(!overflow, "float32 1e39 is out of range");
+
+  auto big = gamex::prepare_search_value(gamex::ValueType::UInt64,
+                                         gamex::Endian::Little,
+                                         "9223372036854775807+2", &error);
+  auto big_number =
+      big ? gamex::decode_number(gamex::ValueType::UInt64,
+                                 gamex::Endian::Little, big->value.bytes)
+          : std::nullopt;
+  expect(big_number && big_number->uinteger == 9223372036854775809ull,
+         error.empty() ? "uint64 expression above int64 max" : error);
+
+  gamex::Number nan;
+  nan.is_float = true;
+  nan.real = std::numeric_limits<double>::quiet_NaN();
+  gamex::Number one;
+  one.is_float = true;
+  one.real = 1;
+  const int unordered = gamex::compare_numbers(nan, one);
+  expect(unordered != 0 && unordered != -1 && unordered != 1,
+         "NaN is not equal, less, or greater");
+}
+
+void test_scan_edge_cases() {
+  auto slot = std::make_unique<std::int32_t>(55);
+  std::string error;
+  auto memory = gamex::ProcessMemory::open(::getpid(), &error);
+  expect(memory.has_value(), "open self for scan edges");
+  if (!memory) {
+    return;
+  }
+
+  gamex::Scanner scanner(*memory);
+  gamex::ScanQuery between;
+  between.type = gamex::ValueType::Int32;
+  between.endian = gamex::Endian::Little;
+  between.op = gamex::CompareOp::Between;
+  between.alignment = 4;
+  between.region_start = reinterpret_cast<std::uintptr_t>(slot.get());
+  between.region_end = between.region_start + sizeof(std::int32_t);
+  auto high = gamex::encode_text(gamex::ValueType::Int32, gamex::Endian::Little,
+                                 "60", nullptr);
+  auto low = gamex::encode_text(gamex::ValueType::Int32, gamex::Endian::Little,
+                                "50", nullptr);
+  between.value = *high;
+  between.upper = *low;
+  const auto swapped = scanner.scan(between);
+  expect(swapped.ok,
+         swapped.message.empty() ? "swapped between" : swapped.message);
+  bool found = false;
+  for (const auto &hit : scanner.hits()) {
+    if (hit.address == between.region_start) {
+      found = true;
+    }
+  }
+  expect(found, "between accepts bounds in either order");
+
+  const auto preserved = scanner.hit_count();
+  gamex::ScanQuery rejected = between;
+  rejected.op = gamex::CompareOp::NotEqual;
+  const auto bad = scanner.scan(rejected);
+  expect(!bad.ok, "first-scan not-equal is rejected");
+  expect(scanner.hit_count() == preserved, "rejected scan keeps previous hits");
+
+  auto text = std::make_unique<std::array<char, 16>>();
+  std::memcpy(text->data(), "UniqueGXStr!", 12);
+  gamex::ScanQuery literal;
+  literal.type = gamex::ValueType::StringUtf8;
+  literal.op = gamex::CompareOp::Equal;
+  literal.alignment = 1;
+  literal.region_start = reinterpret_cast<std::uintptr_t>(text->data());
+  literal.region_end = literal.region_start + text->size();
+  auto encoded =
+      gamex::encode_text(gamex::ValueType::StringUtf8, gamex::Endian::Little,
+                         "UniqueGXStr!", &error);
+  expect(encoded.has_value(), "encode search string");
+  if (!encoded) {
+    return;
+  }
+  literal.value = *encoded;
+  gamex::Scanner strings(*memory);
+  const auto found_text = strings.scan(literal);
+  expect(found_text.ok && strings.hit_count() >= 1,
+         "string scan finds the buffer");
+  (*text)[0] = 'u';
+  gamex::ScanQuery changed;
+  changed.type = gamex::ValueType::StringUtf8;
+  changed.op = gamex::CompareOp::Changed;
+  changed.alignment = 1;
+  const auto refined = strings.refine(changed);
+  expect(refined.ok,
+         refined.message.empty() ? "string changed" : refined.message);
+  found = false;
+  for (const auto &hit : strings.hits()) {
+    if (hit.address == literal.region_start) {
+      found = true;
+    }
+  }
+  expect(found, "changed refine keeps a string without a new value");
+
+  auto wide =
+      std::make_unique<std::int64_t>(std::numeric_limits<std::int64_t>::min());
+  std::vector<gamex::ScanHit> seeded(1);
+  seeded[0].address = reinterpret_cast<std::uintptr_t>(wide.get());
+  seeded[0].previous.resize(sizeof(std::int64_t));
+  std::memcpy(seeded[0].previous.data(), wide.get(), sizeof(std::int64_t));
+  *wide = std::numeric_limits<std::int64_t>::max();
+  gamex::Scanner deltas(*memory);
+  deltas.replace_hits(seeded);
+  gamex::ScanQuery grew;
+  grew.type = gamex::ValueType::Int64;
+  grew.endian = gamex::Endian::Little;
+  grew.op = gamex::CompareOp::IncreasedBy;
+  grew.alignment = 8;
+  auto one = gamex::encode_i64(gamex::ValueType::Int64, gamex::Endian::Little,
+                               1, nullptr);
+  grew.value = *one;
+  const auto extreme = deltas.refine(grew);
+  expect(extreme.ok, "increased-by across int64 extremes does not crash");
+  expect(deltas.hit_count() == 0, "int64 min->max is not increased-by 1");
+
+  *wide = std::numeric_limits<std::int64_t>::min() + 7;
+  seeded[0].previous.resize(sizeof(std::int64_t));
+  const std::int64_t min_value = std::numeric_limits<std::int64_t>::min();
+  std::memcpy(seeded[0].previous.data(), &min_value, sizeof(min_value));
+  deltas.replace_hits(seeded);
+  auto seven = gamex::encode_i64(gamex::ValueType::Int64, gamex::Endian::Little,
+                                 7, nullptr);
+  grew.value = *seven;
+  const auto near_min = deltas.refine(grew);
+  expect(near_min.ok && deltas.hit_count() == 1,
+         "increased-by 7 from int64 min is exact");
+
+  constexpr std::size_t kChunk = 1u << 20;
+  std::vector<std::byte> block(kChunk + 32, std::byte{0});
+  const std::int32_t marker = 0x51A7C0DE;
+  const std::size_t at = kChunk - 2;
+  std::memcpy(block.data() + at, &marker, sizeof(marker));
+  gamex::ScanQuery boundary;
+  boundary.type = gamex::ValueType::Int32;
+  boundary.endian = gamex::Endian::Little;
+  boundary.op = gamex::CompareOp::Equal;
+  boundary.alignment = 1;
+  boundary.region_start = reinterpret_cast<std::uintptr_t>(block.data());
+  boundary.region_end = boundary.region_start + block.size();
+  boundary.value = *gamex::encode_i64(gamex::ValueType::Int32,
+                                      gamex::Endian::Little, marker, nullptr);
+  gamex::Scanner edges(*memory);
+  const auto crossed = edges.scan(boundary);
+  expect(crossed.ok,
+         crossed.message.empty() ? "boundary scan" : crossed.message);
+  std::size_t copies = 0;
+  for (const auto &hit : edges.hits()) {
+    if (hit.address == boundary.region_start + at) {
+      ++copies;
+    }
+  }
+  expect(copies == 1, "value spanning a 1 MiB read is found once");
+
+  alignas(4) unsigned char be_bytes[4] = {0x01, 0x02, 0x03, 0x04};
+  gamex::ScanQuery be;
+  be.type = gamex::ValueType::Int32;
+  be.endian = gamex::Endian::Big;
+  be.op = gamex::CompareOp::Equal;
+  be.alignment = 1;
+  be.region_start = reinterpret_cast<std::uintptr_t>(be_bytes);
+  be.region_end = be.region_start + sizeof(be_bytes);
+  be.value = *gamex::encode_text(gamex::ValueType::Int32, gamex::Endian::Big,
+                                 "0x01020304", nullptr);
+  gamex::Scanner be_scan(*memory);
+  const auto be_status = be_scan.scan(be);
+  expect(be_status.ok, "big-endian scan runs");
+  found = false;
+  for (const auto &hit : be_scan.hits()) {
+    if (hit.address == be.region_start) {
+      found = true;
+    }
+  }
+  expect(found, "big-endian 0x01020304 matches stored bytes");
+}
+
+void test_snapshot_undo_and_modules() {
+  auto slot = std::make_unique<std::int32_t>(111);
+  std::string error;
+  auto memory = gamex::ProcessMemory::open(::getpid(), &error);
+  expect(memory.has_value(), "open self for snapshot undo");
+  if (!memory) {
+    return;
+  }
+  gamex::Scanner scanner(*memory);
+  gamex::ScanQuery query;
+  query.type = gamex::ValueType::Int32;
+  query.op = gamex::CompareOp::Unknown;
+  query.alignment = 4;
+  query.region_start = reinterpret_cast<std::uintptr_t>(slot.get());
+  query.region_end = query.region_start + sizeof(std::int32_t);
+  const auto snapshot = scanner.scan(query);
+  expect(snapshot.ok && scanner.has_snapshot() && scanner.hit_count() == 0,
+         "unknown scan keeps a snapshot");
+  expect(scanner.arm_snapshot_undo(), "arm snapshot undo");
+  *slot = 222;
+  query.op = gamex::CompareOp::Changed;
+  const auto refined = scanner.refine(query);
+  expect(refined.ok && scanner.hit_count() == 1 && !scanner.has_snapshot(),
+         "changed refine consumes the snapshot");
+  expect(scanner.snapshot_undo_ready(), "snapshot kept for undo");
+  expect(scanner.restore_snapshot_undo(), "undo restores snapshot");
+  expect(scanner.has_snapshot() && scanner.hit_count() == 0,
+         "undo returns to the unknown snapshot");
+  const auto again = scanner.refine(query);
+  expect(again.ok && scanner.hit_count() == 1, "refine works again after undo");
+
+  gamex::MemoryRegion left;
+  left.start = 0x1000;
+  left.end = 0x2000;
+  left.readable = true;
+  left.pathname = "/opt/a/lib.so";
+  gamex::MemoryRegion right = left;
+  right.start = 0x5000;
+  right.end = 0x6000;
+  gamex::MemoryRegion other;
+  other.start = 0x3000;
+  other.end = 0x4000;
+  other.readable = true;
+  other.pathname = "/opt/b/lib.so";
+  const auto modules = gamex::ModuleMap::from_regions({left, other, right});
+  const auto *gap_owner = modules.find_containing(0x3500);
+  expect(gap_owner != nullptr && gap_owner->path == "/opt/b/lib.so",
+         "address inside another module is not swallowed by a gap");
+  const auto *left_owner = modules.find_containing(0x1800);
+  expect(left_owner != nullptr && left_owner->path == "/opt/a/lib.so",
+         "address in the first segment stays with that module");
+  expect(modules.find_containing(0x4500) == nullptr,
+         "hole between segments belongs to nobody");
+  expect(modules.find_by_name("lib.so") == nullptr,
+         "two lib.so basenames are ambiguous");
+  const auto resolved = modules.resolve_static("/opt/a/lib.so", 0x800);
+  expect(resolved && *resolved == 0x1800,
+         "static offset resolves inside a segment");
+  expect(!modules.resolve_static("/opt/a/lib.so", 0x2500),
+         "offset landing in a gap is rejected");
+
+  const auto path =
+      std::filesystem::temp_directory_path() / "gamex-bad-offsets.gxt";
+  {
+    std::ofstream out(path);
+    out << "gamex-table 1\n---\n";
+    out << "description: gold\naddress: 0x1000\ntype: i32\nendian: le\n";
+    out << "frozen: 0\nfreeze_mode: normal\nvalue: 1\n";
+    out << "clamp_min: -\nclamp_max: -\ngroup: \nmodule: -\n";
+    out << "static_offset: -\npointer_offsets: 0,zz\nemulator: -\n";
+    out << "guest_address: -\n";
+  }
+  gamex::AddressTable broken;
+  expect(!broken.load(path.string(), &error),
+         "broken pointer offset fails load");
+  {
+    std::ofstream out(path);
+    out << "gamex-table 1\n---\n";
+    out << "description: gold\naddress: 0x1000\ntype: i32\nendian: le\n";
+    out << "frozen: 0\nfreeze_mode: normal\nvalue: 1\n";
+    out << "clamp_min: -\nclamp_max: -\ngroup: \nmodule: game.so\n";
+    out << "static_offset: 0x10\npointer_offsets: 0, 8\nemulator: -\n";
+    out << "guest_address: -\n";
+  }
+  gamex::AddressTable spaced;
+  expect(spaced.load(path.string(), &error),
+         error.empty() ? "spaced offsets load" : error);
+  expect(!spaced.entries().empty() &&
+             spaced.entries()[0].pointer_offsets.size() == 2 &&
+             spaced.entries()[0].pointer_offsets[1] == 8,
+         "spaces around pointer offsets are kept");
+  std::filesystem::remove(path);
+
+  const std::byte ret_pad[] = {std::byte{0xF3}, std::byte{0xC3},
+                               std::byte{0x90}};
+  const std::byte plain_ret[] = {std::byte{0xC3}};
+  const std::byte nop[] = {std::byte{0x90}};
+  expect(gamex::instruction_is_return(ret_pad), "rep ret is a return");
+  expect(gamex::instruction_is_return(plain_ret), "plain ret is a return");
+  expect(!gamex::instruction_is_return(nop), "nop is not a return");
+
+  gamex::StructureTemplate overlap;
+  gamex::StructureField first;
+  first.offset = 0;
+  first.type = gamex::ValueType::Int32;
+  first.value = *gamex::encode_i64(gamex::ValueType::Int32,
+                                   gamex::Endian::Little, 1, nullptr);
+  gamex::StructureField second = first;
+  second.offset = 2;
+  overlap.fields = {first, second};
+  expect(!overlap.validate(&error),
+         "overlapping structure fields are rejected");
+  const std::byte bytes[4] = {};
+  gamex::StructureField huge = first;
+  huge.offset = std::numeric_limits<std::size_t>::max() - 1;
+  gamex::StructureTemplate dangerous;
+  dangerous.fields = {huge};
+  expect(!gamex::structure_matches(dangerous, bytes, sizeof(bytes)),
+         "overflowing field offset does not match");
+}
+
+void test_dump_exact_integers() {
+  auto low = std::make_unique<std::uint64_t>(9007199254740992ull);
+  auto high = std::make_unique<std::uint64_t>(9007199254740993ull);
+  std::string error;
+  auto memory = gamex::ProcessMemory::open(::getpid(), &error);
+  expect(memory.has_value(), "open self for exact dumps");
+  if (!memory) {
+    return;
+  }
+  gamex::Scanner scanner(*memory);
+  std::vector<gamex::ScanHit> hits(2);
+  hits[0].address = reinterpret_cast<std::uintptr_t>(low.get());
+  hits[1].address = reinterpret_cast<std::uintptr_t>(high.get());
+  for (auto &hit : hits) {
+    hit.previous.assign(sizeof(std::uint64_t), std::byte{0});
+  }
+  scanner.replace_hits(hits);
+  gamex::DumpBook book;
+  expect(book.capture_hits(0, scanner, *memory, gamex::ValueType::UInt64,
+                           gamex::Endian::Little, &error),
+         error.empty() ? "capture M1" : error);
+  *low = 9007199254740993ull;
+  *high = 9007199254740992ull;
+  expect(book.capture_hits(1, scanner, *memory, gamex::ValueType::UInt64,
+                           gamex::Endian::Little, &error),
+         error.empty() ? "capture M2" : error);
+  const auto status =
+      book.refine_formula(scanner, *memory, gamex::ValueType::UInt64,
+                          gamex::Endian::Little, "M1<>M2", &error);
+  expect(status.ok, status.message.empty() ? "exact formula" : status.message);
+  expect(status.hit_count == 2,
+         "uint64 values that collapse in double stay distinct");
+}
+
 } // namespace
 
 int main() {
@@ -1315,6 +1714,10 @@ int main() {
   test_emulator_guest_mapping();
   test_watchpoint_child();
   test_pointer_scan_child();
+  test_expression_exactness();
+  test_scan_edge_cases();
+  test_snapshot_undo_and_modules();
+  test_dump_exact_integers();
   if (g_failures != 0) {
     std::cerr << g_failures << " test(s) failed\n";
     return 1;

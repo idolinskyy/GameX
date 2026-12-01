@@ -3,6 +3,9 @@
 #include "core/expression.hpp"
 
 #include <cctype>
+#include <charconv>
+#include <cmath>
+#include <limits>
 #include <vector>
 
 namespace gamex {
@@ -51,7 +54,6 @@ std::optional<PreparedValue> prepare_search_value(ValueType type, Endian endian,
     }
     return PreparedValue{std::move(*encoded), {}};
   }
-  std::string body(text);
   if (looks_like_expression(text)) {
     if (is_float_type(type)) {
       const auto value = eval_f64(text, {}, error);
@@ -64,17 +66,56 @@ std::optional<PreparedValue> prepare_search_value(ValueType type, Endian endian,
       }
       return PreparedValue{std::move(*encoded), {}};
     }
-    const auto value = eval_i64(text, {}, error);
-    if (!value) {
+    const auto number = eval_expr(text, {}, false, error);
+    if (!number) {
       return std::nullopt;
     }
-    if (is_unsigned_type(type) && *value < 0) {
+    if (number->exact && !number->is_signed) {
+      if (!is_unsigned_type(type)) {
+        if (error) {
+          *error = "Число поза діапазоном знакового типу; для великих значень "
+                   "оберіть беззнаковий тип";
+        }
+        return std::nullopt;
+      }
+      std::string digits(32, '\0');
+      const auto written = std::to_chars(digits.data(), digits.data() + digits.size(),
+                                        number->bits);
+      if (written.ec != std::errc{}) {
+        if (error) {
+          *error = "Число поза діапазоном";
+        }
+        return std::nullopt;
+      }
+      digits.resize(static_cast<std::size_t>(written.ptr - digits.data()));
+      auto encoded = encode_text(type, endian, digits, error);
+      if (!encoded) {
+        return std::nullopt;
+      }
+      return PreparedValue{std::move(*encoded), {}};
+    }
+    std::int64_t integer = 0;
+    if (number->exact) {
+      integer = number->signed_bits();
+    } else {
+      if (!std::isfinite(number->real) ||
+          number->real >= 9223372036854775808.0 ||
+          number->real <
+              static_cast<double>(std::numeric_limits<std::int64_t>::min())) {
+        if (error) {
+          *error = "Результат поза діапазоном цілого";
+        }
+        return std::nullopt;
+      }
+      integer = static_cast<std::int64_t>(number->real);
+    }
+    if (is_unsigned_type(type) && integer < 0) {
       if (error) {
         *error = "Від'ємний результат для беззнакового типу";
       }
       return std::nullopt;
     }
-    auto encoded = encode_i64(type, endian, *value, error);
+    auto encoded = encode_i64(type, endian, integer, error);
     if (!encoded) {
       return std::nullopt;
     }

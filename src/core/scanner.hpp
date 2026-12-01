@@ -69,6 +69,13 @@ public:
   bool has_snapshot() const { return !snapshots_.empty(); }
   bool truncated() const { return truncated_; }
 
+  // Перед відсівом невідомого знімка: після refine знімок можна повернути
+  // одним undo, не тримаючи другу копію під час проходу.
+  bool arm_snapshot_undo();
+  bool restore_snapshot_undo();
+  void discard_snapshot_undo();
+  bool snapshot_undo_ready() const { return snapshot_undo_ready_; }
+
   // Лише для тестів: імітує «досягнуто ліміт» без 2M хітів.
   void mark_truncated_for_test() { truncated_ = true; }
 
@@ -98,6 +105,9 @@ private:
   std::vector<std::byte> previous_;
   std::uint32_t width_ = 0;
   std::vector<Snapshot> snapshots_;
+  std::vector<Snapshot> undo_snapshots_;
+  bool snapshot_undo_armed_ = false;
+  bool snapshot_undo_ready_ = false;
   bool truncated_ = false;
 };
 

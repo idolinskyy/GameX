@@ -1,6 +1,7 @@
 #include "core/module_map.hpp"
 
 #include <algorithm>
+#include <limits>
 
 namespace gamex {
 namespace {
@@ -10,6 +11,15 @@ bool is_file_backed(const MemoryRegion& region) {
 }
 
 }  // namespace
+
+bool ModuleInfo::contains(std::uintptr_t address) const {
+    for (const auto& segment : segments) {
+        if (address >= segment.first && address < segment.second) {
+            return true;
+        }
+    }
+    return segments.empty() && address >= base && address < end;
+}
 
 std::string module_basename(std::string_view path) {
     const auto slash = path.find_last_of('/');
@@ -37,10 +47,12 @@ ModuleMap ModuleMap::from_regions(const std::vector<MemoryRegion>& regions) {
             info.path = region.pathname;
             info.base = region.start;
             info.end = region.end;
+            info.segments.emplace_back(region.start, region.end);
             map.modules_.push_back(std::move(info));
         } else {
             existing->base = std::min(existing->base, region.start);
             existing->end = std::max(existing->end, region.end);
+            existing->segments.emplace_back(region.start, region.end);
         }
     }
     std::ranges::sort(map.modules_, [](const ModuleInfo& left, const ModuleInfo& right) {
@@ -54,20 +66,35 @@ ModuleMap ModuleMap::from_process(const ProcessMemory& memory) {
 }
 
 const ModuleInfo* ModuleMap::find_by_name(std::string_view name) const {
-    const ModuleInfo* best = nullptr;
+    const ModuleInfo* path_match = nullptr;
+    const ModuleInfo* name_match = nullptr;
+    int name_count = 0;
     for (const ModuleInfo& info : modules_) {
-        if (info.name == name || info.path == name) {
-            if (best == nullptr || info.base < best->base) {
-                best = &info;
+        if (info.path == name) {
+            if (path_match == nullptr || info.base < path_match->base) {
+                path_match = &info;
+            }
+        }
+        if (info.name == name) {
+            ++name_count;
+            if (name_match == nullptr || info.base < name_match->base) {
+                name_match = &info;
             }
         }
     }
-    return best;
+    if (path_match != nullptr) {
+        return path_match;
+    }
+    // Два різні файли з одним basename — не вгадуємо адресу.
+    if (name_count == 1) {
+        return name_match;
+    }
+    return nullptr;
 }
 
 const ModuleInfo* ModuleMap::find_containing(std::uintptr_t address) const {
     for (const ModuleInfo& info : modules_) {
-        if (address >= info.base && address < info.end) {
+        if (info.contains(address)) {
             return &info;
         }
     }
@@ -80,7 +107,14 @@ std::optional<std::uintptr_t> ModuleMap::resolve_static(std::string_view module_
     if (module == nullptr) {
         return std::nullopt;
     }
-    return module->base + offset;
+    if (offset > std::numeric_limits<std::uintptr_t>::max() - module->base) {
+        return std::nullopt;
+    }
+    const auto address = module->base + offset;
+    if (!module->contains(address)) {
+        return std::nullopt;
+    }
+    return address;
 }
 
 }  // namespace gamex

@@ -2,8 +2,20 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 
 namespace gamex {
+namespace {
+
+bool checked_end(std::size_t offset, std::size_t width, std::size_t& end) {
+  if (width > std::numeric_limits<std::size_t>::max() - offset) {
+    return false;
+  }
+  end = std::max(end, offset + width);
+  return true;
+}
+
+}  // namespace
 
 std::size_t StructureTemplate::span() const {
   std::size_t end = 0;
@@ -11,7 +23,9 @@ std::size_t StructureTemplate::span() const {
     if (field.value.bytes.empty()) {
       continue;
     }
-    end = std::max(end, field.offset + field.value.bytes.size());
+    if (!checked_end(field.offset, field.value.bytes.size(), end)) {
+      return 0;
+    }
   }
   return end;
 }
@@ -41,6 +55,27 @@ bool StructureTemplate::validate(std::string* error) const {
     if (is_fixed_width(field.type) && field.value.bytes.size() != fixed_width(field.type)) {
       if (error) {
         *error = "Ширина значення не збігається з типом поля";
+      }
+      return false;
+    }
+    if (field.value.bytes.size() >
+        std::numeric_limits<std::size_t>::max() - field.offset) {
+      if (error) {
+        *error = "Зсув поля виходить за межі адреси";
+      }
+      return false;
+    }
+  }
+  std::vector<std::pair<std::size_t, std::size_t>> ranges;
+  ranges.reserve(fields.size());
+  for (const StructureField& field : fields) {
+    ranges.emplace_back(field.offset, field.offset + field.value.bytes.size());
+  }
+  std::sort(ranges.begin(), ranges.end());
+  for (std::size_t i = 1; i < ranges.size(); ++i) {
+    if (ranges[i].first < ranges[i - 1].second) {
+      if (error) {
+        *error = "Поля структури перекриваються";
       }
       return false;
     }
@@ -81,6 +116,12 @@ std::optional<StructureTemplate> draft_structure(std::string_view name,
   tmpl.name = std::string(name);
   tmpl.endian = sorted.front().endian;
   for (const StructureDraftSource& src : sorted) {
+    if (src.endian != tmpl.endian) {
+      if (error) {
+        *error = "Усі поля чорновика мають мати однаковий порядок байтів";
+      }
+      return std::nullopt;
+    }
     StructureField field;
     field.offset = static_cast<std::size_t>(src.address - base);
     field.type = src.type;
@@ -107,7 +148,7 @@ bool structure_matches(const StructureTemplate& tmpl, const std::byte* data, std
   }
   for (const StructureField& field : tmpl.fields) {
     const std::size_t width = field.value.bytes.size();
-    if (field.offset + width > available) {
+    if (field.offset > available || width > available - field.offset) {
       return false;
     }
     if (std::memcmp(data + field.offset, field.value.bytes.data(), width) != 0) {
